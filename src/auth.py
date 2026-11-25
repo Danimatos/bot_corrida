@@ -191,6 +191,17 @@ def _login_via_playwright() -> str:
                 )
 
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=TIMEOUT * 1000)
+            # Banner de consentimento OneTrust cobre a pagina e intercepta
+            # cliques (visto na VPS): aceita/fecha antes de mexer no form.
+            for sel in ("#onetrust-accept-btn-handler", "#onetrust-close-btn-container button"):
+                try:
+                    btn = page.locator(sel)
+                    if btn.count():
+                        btn.first.click(timeout=3000)
+                        page.wait_for_timeout(500)
+                        break
+                except Exception:
+                    pass  # banner pode nao aparecer; seguimos
             # reCAPTCHA v3 preenche o CaptchaToken sozinho; damos um tempo.
             page.wait_for_timeout(2500)
             page.fill('input[name="Username"]', config.tp_username)

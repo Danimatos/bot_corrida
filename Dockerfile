@@ -9,8 +9,13 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Fallback de renovacao do cookie do TP (abordagem B): Chromium headless.
-# --with-deps instala as bibliotecas de sistema que o navegador precisa.
-RUN playwright install --with-deps chromium
+# libatomic1: o driver node do playwright precisa dela antes de qualquer
+# comando (sem ela: "error while loading shared libraries: libatomic.so.1").
+# --with-deps instala as demais bibliotecas de sistema do navegador.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && playwright install --with-deps chromium
 
 COPY src/ ./src/
 

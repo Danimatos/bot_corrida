@@ -1,4 +1,5 @@
 """Notificacoes via Telegram (adaptado do legacy/tp_sync_pc.py)."""
+import html
 import logging
 import requests
 
@@ -18,6 +19,11 @@ def send_telegram_msg(message: str) -> None:
     payload = {"chat_id": chat_id, "text": message, "parse_mode": "HTML"}
     try:
         resp = requests.post(url, data=payload, timeout=15)
+        if resp.status_code == 400 and "can't parse entities" in resp.text:
+            # Mensagem interpolou texto com '<' '>' (ex: erro HTTP com HTML do
+            # TP dentro de <code>). Reenvia sem parse_mode para nao perder o alerta.
+            payload.pop("parse_mode")
+            resp = requests.post(url, data=payload, timeout=15)
         if resp.status_code != 200:
             log.error("Telegram respondeu %s: %s", resp.status_code, resp.text[:200])
     except Exception as e:

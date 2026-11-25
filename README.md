@@ -17,6 +17,7 @@ Sem Selenium — apenas `requests` contra as APIs HTTP.
 ```
 src/
   config.py        # leitura do .env
+  auth.py          # renovacao automatica do cookie do TP (login -> tp_cookie.txt)
   tp_api.py        # cliente TrainingPeaks (cookie -> token Bearer)
   intervals_api.py # cliente Intervals.icu (Basic Auth API_KEY)
   notify.py        # Telegram
@@ -27,13 +28,23 @@ data/              # estado de sincronização (volume no Docker)
 
 ## Como a autenticação funciona
 
-**TrainingPeaks:** o `.env` recebe só o **valor** do cookie `Production_tpAuth`
-(copie do navegador logado: DevTools → Application → Cookies). O código monta o
-header `Cookie: Production_tpAuth=<valor>` e o envia a
-`GET https://tpapi.trainingpeaks.com/users/v3/token`, que devolve um token
-Bearer de ~1 h. Todas as demais chamadas usam `Authorization: Bearer <token>`;
-em 401 o token é renovado automaticamente. **Se o cookie expirar, o serviço
-avisa no Telegram — basta atualizar `TP_SESSION_COOKIE` no `.env` e reiniciar.**
+**TrainingPeaks:** o cookie de sessão `Production_tpAuth` (válido por ~30–60
+dias) é renovado **automaticamente** pelo `src/auth.py`: com `TP_USERNAME` e
+`TP_PASS` no `.env`, um job do APScheduler reloga a cada 7 dias (e também na
+subida) e salva o valor novo em `data/tp_cookie.txt`. O login usa o formulário
+web (`POST https://home.trainingpeaks.com/login` com token antiforgery, só
+`requests`); se o TP exigir captcha/MFA, há fallback com Playwright headless
+(já instalado na imagem Docker). O cookie novo é validado contra o endpoint de
+token antes de ser gravado.
+
+O `tp_api.py` lê o cookie **sempre de `data/tp_cookie.txt`**; o
+`TP_SESSION_COOKIE` do `.env` é apenas o fallback inicial enquanto o arquivo
+não existir. O código monta o header `Cookie: Production_tpAuth=<valor>` e o
+envia a `GET https://tpapi.trainingpeaks.com/users/v3/token`, que devolve um
+token Bearer de ~1 h. Todas as demais chamadas usam
+`Authorization: Bearer <token>`; em 401 o token é renovado — e se o **cookie**
+tiver expirado, o login automático roda na hora e a chamada é repetida. Se a
+renovação falhar (senha errada, MFA, captcha), o serviço avisa no Telegram.
 
 - Calendário: `GET /fitness/v6/athletes/{id}/workouts/{YYYY-MM-DD}/{YYYY-MM-DD}`
 - Download planejado: `GET /fitness/v6/athletes/{id}/workouts/{workoutId}/fordevice/fit`

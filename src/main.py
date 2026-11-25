@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException, Request
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from . import intervals_api, tp_api
+from . import auth, intervals_api, tp_api
 from .config import config
 from .notify import send_telegram_msg
 from . import state
@@ -215,6 +215,29 @@ def poll_completed_activities() -> None:
         _backfill_lock.release()
 
 
+# ---------------------------------------------------------------- Renovacao do cookie TP
+
+def refresh_tp_cookie_job() -> None:
+    """Job de manutencao: reloga no TP a cada 7 dias para o cookie nunca expirar.
+
+    O cookie Production_tpAuth dura ~30-60 dias; renovando semanalmente temos
+    folga grande mesmo se uma execucao falhar (o tp_api ainda renova sob demanda
+    quando recebe 401). So alerta no Telegram se a renovacao falhar.
+    """
+    if not config.tp_username or not config.tp_pass:
+        log.info("TP_USERNAME/TP_PASS ausentes; renovacao automatica do cookie desativada.")
+        return
+    try:
+        auth.refresh_tp_cookie()
+        log.info("Renovacao semanal do cookie do TP concluida.")
+    except Exception as e:
+        log.error("Renovacao automatica do cookie do TP falhou: %s", e)
+        send_telegram_msg(
+            "⚠️ Falha ao renovar o cookie do TrainingPeaks: "
+            f"<code>{e}</code>\nO bot continua com o cookie atual ate ele expirar."
+        )
+
+
 # ---------------------------------------------------------------- Ciclo de vida
 
 scheduler = BackgroundScheduler(timezone="UTC")
@@ -238,11 +261,23 @@ def on_startup() -> None:
             minutes=config.intervals_poll_minutes,
             id="intervals_poll",
         )
+    # Manutencao: renova o cookie do TP a cada 7 dias (primeira execucao na
+    # subida, para ja partir de um cookie fresco se houver credenciais).
+    if config.tp_username and config.tp_pass:
+        scheduler.add_job(
+            refresh_tp_cookie_job,
+            "interval",
+            days=7,
+            id="tp_cookie_refresh",
+            next_run_time=datetime.now(timezone.utc),
+        )
     scheduler.start()
     log.info(
-        "Servico iniciado. Ida TP->Intervals a cada %d min; sondagem Intervals a cada %d min.",
+        "Servico iniciado. Ida TP->Intervals a cada %d min; sondagem Intervals a cada %d min; "
+        "renovacao do cookie TP: %s.",
         config.sync_interval_minutes,
         config.intervals_poll_minutes,
+        "a cada 7 dias" if (config.tp_username and config.tp_pass) else "desativada (sem TP_USERNAME/TP_PASS)",
     )
     send_telegram_msg("🖥️ <b>bot_corrida acordou!</b> 🏃‍♂️💨")
 

@@ -28,7 +28,9 @@ def _require(name: str) -> str:
 @dataclass(frozen=True)
 class Config:
     # TrainingPeaks
-    tp_cookie: str            # valor do cookie Production_tpAuth
+    tp_cookie: str            # valor do cookie Production_tpAuth (fallback inicial)
+    tp_username: str          # usuario do TP (renovacao automatica do cookie)
+    tp_pass: str              # senha do TP (renovacao automatica do cookie)
     tp_athlete_id: str        # ID do atleta no TP
     # Intervals.icu
     intervals_api_key: str
@@ -52,7 +54,11 @@ class Config:
 
 def load_config() -> Config:
     return Config(
-        tp_cookie=_require("TP_SESSION_COOKIE"),
+        # Cookie do .env e so o fallback inicial: o valor vigente fica em
+        # data/tp_cookie.txt, renovado por src/auth.py com usuario/senha.
+        tp_cookie=os.getenv("TP_SESSION_COOKIE", "").strip(),
+        tp_username=os.getenv("TP_USERNAME", "").strip(),
+        tp_pass=os.getenv("TP_PASS", "").strip(),
         tp_athlete_id=_require("TP_ATHLETE_ID"),
         intervals_api_key=_require("INTERVALS_API_KEY"),
         intervals_athlete_id=_require("INTERVALS_ATHLETE_ID"),

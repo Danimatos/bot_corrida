@@ -8,6 +8,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Fallback de renovacao do cookie do TP (abordagem B): Chromium headless.
+# --with-deps instala as bibliotecas de sistema que o navegador precisa.
+RUN playwright install --with-deps chromium
+
 COPY src/ ./src/
 
 # Pasta de estado/cache (montada como volume no compose)

@@ -6,6 +6,12 @@ de fitness. Ele e enviado UMA vez no header Cookie para o endpoint de token,
 que devolve um access_token OAuth de curta duracao; todas as demais chamadas
 usam "Authorization: Bearer <token>". Em caso de 401, trocamos o cookie por
 um token novo e repetimos a chamada uma unica vez.
+
+FONTE DO COOKIE (em ordem): data/tp_cookie.txt (mantido fresco por
+src/auth.py, que reloga com TP_USERNAME/TP_PASS a cada 7 dias) e, se o
+arquivo nao existir, TP_SESSION_COOKIE do .env como fallback inicial.
+Se o cookie for rejeitado (expirou), chamamos auth.refresh_tp_cookie()
+e repetimos a troca uma unica vez.
 """
 import base64
 import hashlib
@@ -17,6 +23,7 @@ from datetime import date, datetime, timedelta
 
 import requests
 
+from . import auth
 from .config import config
 
 log = logging.getLogger("bot_corrida.tp")
@@ -42,13 +49,28 @@ _token_expires_at: float = 0.0
 _last_request_at: float = 0.0
 
 
+def _raw_cookie_value() -> str:
+    """Cookie vigente: arquivo data/tp_cookie.txt primeiro; .env como fallback."""
+    value = auth.read_cookie_file()
+    if value:
+        return value
+    if config.tp_cookie:
+        return config.tp_cookie.strip()
+    raise RuntimeError(
+        "Sem cookie do TP: data/tp_cookie.txt nao existe e TP_SESSION_COOKIE "
+        "esta vazio no .env. Preencha TP_USERNAME/TP_PASS para renovacao "
+        "automatica ou cole um cookie em TP_SESSION_COOKIE."
+    )
+
+
 def _cookie_header() -> dict:
     """Monta o header Cookie de autenticacao do TrainingPeaks.
 
-    O .env guarda apenas o VALOR do cookie Production_tpAuth (TP_SESSION_COOKIE).
-    O header enviado ao endpoint de token fica assim:
+    A fonte e o VALOR do cookie Production_tpAuth (data/tp_cookie.txt, ou
+    TP_SESSION_COOKIE do .env como fallback). O header enviado ao endpoint
+    de token fica assim:
 
-        Cookie: Production_tpAuth=<valor do TP_SESSION_COOKIE>
+        Cookie: Production_tpAuth=<valor>
 
     Aceitamos colagens em qualquer uma destas formas (e normalizamos):
       - so o valor puro:                          "V00XXXX..."
@@ -59,7 +81,7 @@ def _cookie_header() -> dict:
       - com o nome do header na frente:            "Cookie: Production_tpAuth=..."
       - com aspas em volta (colado de alguma UI):  "\"V00...\""
     """
-    value = config.tp_cookie.strip()
+    value = _raw_cookie_value()
     prefix = "Production_tpAuth="
 
     # Remove "Cookie:" se colaram o header inteiro
@@ -100,26 +122,37 @@ def _cookie_header() -> dict:
 
 
 def _exchange_cookie_for_token() -> str:
-    """Troca o cookie de sessao por um access_token (Bearer) de curta duracao."""
+    """Troca o cookie de sessao por um access_token (Bearer) de curta duracao.
+
+    Se o cookie for rejeitado (401/403 = expirou), tenta renovar o cookie
+    automaticamente via auth.refresh_tp_cookie() e repete a troca UMA vez.
+    """
     global _access_token, _token_expires_at
-    resp = requests.get(
-        f"{BASE_URL}/users/v3/token",
-        headers={**_cookie_header(), "Accept": "application/json"},
-        timeout=TIMEOUT,
-    )
-    if resp.status_code in (401, 403):
-        raise RuntimeError(
-            "Cookie Production_tpAuth rejeitado pelo TP (expirou?). "
-            "Copie um cookie novo do navegador logado para TP_SESSION_COOKIE no .env."
+    for attempt in (1, 2):
+        resp = requests.get(
+            f"{BASE_URL}/users/v3/token",
+            headers={**_cookie_header(), "Accept": "application/json"},
+            timeout=TIMEOUT,
         )
-    resp.raise_for_status()
-    body = resp.json()
-    token = body.get("token", body)  # {"success": true, "token": {...}} ou direto
-    _access_token = token["access_token"]
-    # Renova 60s antes de expirar, por seguranca
-    _token_expires_at = time.time() + float(token.get("expires_in", 3600)) - 60
-    log.info("Token do TrainingPeaks obtido via cookie (expira em ~%ss).", token.get("expires_in", 3600))
-    return _access_token
+        if resp.status_code in (401, 403):
+            if attempt == 1:
+                log.warning("Cookie do TP rejeitado (expirou); renovando via login automatico.")
+                auth.refresh_tp_cookie()  # grava data/tp_cookie.txt; le de la na 2a volta
+                continue
+            raise RuntimeError(
+                "Cookie Production_tpAuth rejeitado pelo TP mesmo apos renovacao "
+                "automatica. Verifique TP_USERNAME/TP_PASS no .env (ou MFA/captcha "
+                "na conta) e os logs de bot_corrida.auth."
+            )
+        resp.raise_for_status()
+        body = resp.json()
+        token = body.get("token", body)  # {"success": true, "token": {...}} ou direto
+        _access_token = token["access_token"]
+        # Renova 60s antes de expirar, por seguranca
+        _token_expires_at = time.time() + float(token.get("expires_in", 3600)) - 60
+        log.info("Token do TrainingPeaks obtido via cookie (expira em ~%ss).", token.get("expires_in", 3600))
+        return _access_token
+    raise RuntimeError("falha inesperada na troca cookie->token")
 
 
 def _get_token() -> str:

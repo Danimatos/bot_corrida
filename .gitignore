@@ -1,0 +1,21 @@
+# Segredos / ambiente
+.env
+# Colagem temporaria de cURL usada para extrair o cookie do TP (apagar depois)
+curl_paste.txt
+
+# Dados locais do serviço (cache de treinos, estado)
+data/*.json
+data/*.fit
+data/*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE / sistema
+.idea/
+.vscode/
+.DS_Store

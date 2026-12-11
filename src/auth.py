@@ -36,6 +36,9 @@ import logging
 import os
 import re
 import threading
+import time
+from datetime import datetime, timezone
+from urllib.parse import quote
 
 import requests
 
@@ -51,6 +54,13 @@ UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# Retry curto para a abordagem A: o gateway do TP responde 502/503/504
+# "Gateway Time-out" em picos (temporario) -- esperar uns segundos e
+# reenviar resolve sem abortar a renovacao inteira.
+RETRY_ATTEMPTS = 3
+RETRY_PAUSE_S = 5.0  # pausa entre tentativas (requests)
+RETRYABLE_STATUS = {502, 503, 504}
 
 # Evita dois refresh simultaneos (job de 7 dias + retry de 401 do tp_api)
 _refresh_lock = threading.Lock()
@@ -97,6 +107,37 @@ def validate_cookie(value: str) -> bool:
 
 # ---------------------------------------------------------------- Abordagem A
 
+def _request_with_retry(
+    session: requests.Session, method: str, url: str, **kwargs
+) -> requests.Response:
+    """GET/POST com retry: timeout de rede e 502/503/504 do gateway sao
+    temporarios (504 Gateway Time-out visto em prod apos restart). Espera
+    alguns segundos entre as tentativas antes de desistir.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            resp = session.request(method, url, **kwargs)
+        except requests.RequestException as e:  # Timeout/ConnectionError
+            last_exc = e
+        else:
+            if resp.status_code in RETRYABLE_STATUS:
+                last_exc = requests.HTTPError(
+                    f"{resp.status_code} do gateway em {url}", response=resp
+                )
+            else:
+                resp.raise_for_status()
+                return resp
+        if attempt < RETRY_ATTEMPTS:
+            log.warning(
+                "TP %s %s falhou (%s); tentativa %d/%d, tentando de novo em %.0fs...",
+                method, url, last_exc, attempt, RETRY_ATTEMPTS, RETRY_PAUSE_S,
+            )
+            time.sleep(RETRY_PAUSE_S)
+    assert last_exc is not None  # o loop sempre retorna ou define last_exc
+    raise last_exc
+
+
 def _login_via_requests() -> str:
     """Login por formulario HTTP puro. Devolve o valor do Production_tpAuth.
 
@@ -107,8 +148,7 @@ def _login_via_requests() -> str:
     session = requests.Session()
     session.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
 
-    page = session.get(LOGIN_URL, timeout=TIMEOUT)
-    page.raise_for_status()
+    page = _request_with_retry(session, "GET", LOGIN_URL, timeout=TIMEOUT)
     m = re.search(
         r'name="__RequestVerificationToken"[^>]*value="([^"]+)"', page.text
     )
@@ -116,7 +156,9 @@ def _login_via_requests() -> str:
         raise RuntimeError("Pagina de login do TP mudou: campo __RequestVerificationToken nao encontrado.")
     antiforgery = m.group(1)
 
-    resp = session.post(
+    resp = _request_with_retry(
+        session,
+        "POST",
         LOGIN_URL,
         data={
             "__RequestVerificationToken": antiforgery,
@@ -154,6 +196,122 @@ def _login_via_requests() -> str:
 
 # ---------------------------------------------------------------- Abordagem B
 
+# Banner de consentimento OneTrust (home.trainingpeaks.com). O overlay
+# div.onetrust-pc-dark-filter cobre a pagina e intercepta pointer events
+# (erro visto em prod: "<div class='onetrust-pc-dark-filter ot-fade-in'>
+# </div> ... intercepts pointer events" no clique do submit). Sem aceitar/
+# fechar o banner, o click no #btnSubmit nunca chega ao botao.
+_ONETRUST_BANNER = (
+    "#onetrust-consent-sdk, #onetrust-banner-sdk, div.onetrust-pc-dark-filter"
+)
+_ONETRUST_ACCEPT = (
+    "button#onetrust-accept-btn-handler",
+    "#onetrust-accept-btn-handler",
+    "#onetrust-reject-all-handler",  # recusar tambem tira o overlay
+    "#onetrust-close-btn-container button",
+    "button.onetrust-close-btn-handler",
+)
+
+
+def _onetrust_pre_cookies() -> list[dict]:
+    """Cookies que marcam o banner OneTrust como 'ja respondido'.
+
+    Injetados no contexto ANTES do goto, impedem o banner de aparecer
+    (melhor do que ter que fecha-lo). Best-effort: se a OneTrust ignorar,
+    o clique de aceite em _dismiss_onetrust_banner cobre o caso.
+    """
+    now = datetime.now(timezone.utc)
+    # OptanonAlertBoxClosed: data ISO do fechamento (o SDK compara com a
+    # data atual e so mostra o banner se estiver vencido/ausente).
+    alert_closed = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    datestamp = quote(
+        now.strftime("%a %b %d %Y %H:%M:%S GMT+0000 (Coordinated Universal Time)")
+    )
+    consent = (
+        "isGpcEnabled=0&datestamp=" + datestamp
+        + "&version=6.30.0&hosts=&groups=C0001%3A1&interactionCount=1"
+    )
+    return [
+        {
+            "name": "OptanonAlertBoxClosed",
+            "value": alert_closed,
+            "domain": ".trainingpeaks.com",
+            "path": "/",
+        },
+        {
+            "name": "OptanonConsent",
+            "value": consent,
+            "domain": ".trainingpeaks.com",
+            "path": "/",
+        },
+    ]
+
+
+def _dismiss_onetrust_banner(page, wait_ms: int = 3000) -> bool:
+    """Verifica se o banner de cookies OneTrust esta presente e o aceita.
+
+    Devolve True se o banner estava visivel e foi clicado. Se nao houver
+    banner (cookies pre-injetados ou site sem OneTrust), nao faz nada e
+    devolve False -- try/except em tudo para nunca travar o login por
+    causa do consentimento.
+    """
+    # 1) O banner esta visivel agora (ou aparece dentro de wait_ms)? O SDK
+    #    da OneTrust e injetado por JS e pode chegar depois do domcontentloaded.
+    if wait_ms:
+        try:
+            page.wait_for_selector(_ONETRUST_BANNER, state="visible", timeout=wait_ms)
+        except Exception:
+            return False  # banner nao apareceu: nada a fazer
+    elif not page.locator(_ONETRUST_BANNER).first.is_visible():
+        return False
+
+    log.info("Banner OneTrust visivel; aceitando para liberar o form de login.")
+    for sel in _ONETRUST_ACCEPT:
+        try:
+            btn = page.locator(sel)
+            if btn.first.is_visible():
+                btn.first.click(timeout=3000)
+                break
+        except Exception:
+            continue  # seletor ausente/clique perdido: tenta o proximo
+    else:
+        log.warning("Banner OneTrust visivel, mas nenhum botao de aceite funcionou.")
+
+    # O clique remove o overlay de forma assincrona; espera o filtro escuro
+    # sair da frente para nao interceptar o click do submit.
+    try:
+        page.wait_for_selector(
+            "div.onetrust-pc-dark-filter", state="hidden", timeout=5000
+        )
+    except Exception:
+        pass  # se seguir na frente, _click_submit tenta force=True
+    return True
+
+
+def _click_submit(page) -> None:
+    """Clica no botao de login (#btnSubmit), contornando o overlay OneTrust.
+
+    Tentativas: 1) clique normal; 2) re-aceita o banner (pode ter voltado
+    entre o goto e o clique) e clica de novo; 3) force=True, que ignora o
+    hit-target check e dispara o evento mesmo com overlay na frente.
+    """
+    for attempt, kwargs in enumerate(
+        (
+            {"timeout": 5000},
+            {"timeout": 5000},
+            {"timeout": 5000, "force": True},
+        ),
+        start=1,
+    ):
+        try:
+            page.click("#btnSubmit", **kwargs)
+            return
+        except Exception:
+            if attempt == 3:
+                raise
+            _dismiss_onetrust_banner(page, wait_ms=0)
+
+
 def _login_via_playwright() -> str:
     """Fallback: Chromium headless preenche o formulario e captura o cookie.
 
@@ -175,6 +333,12 @@ def _login_via_playwright() -> str:
         )
         try:
             context = browser.new_context(user_agent=UA, locale="en-US")
+            # Pre-consentimento OneTrust: com esses cookies o banner nem
+            # chega a aparecer (o overlay nao intercepta o #btnSubmit).
+            try:
+                context.add_cookies(_onetrust_pre_cookies())
+            except Exception as e:
+                log.warning("Nao conseguiu pre-injetar cookies OneTrust: %s", e)
             # Stealth minimo: esconde navigator.webdriver (playwright-stealth
             # completo e opcional; se estiver instalado, usamos).
             try:
@@ -191,22 +355,18 @@ def _login_via_playwright() -> str:
                 )
 
             page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=TIMEOUT * 1000)
-            # Banner de consentimento OneTrust cobre a pagina e intercepta
-            # cliques (visto na VPS): aceita/fecha antes de mexer no form.
-            for sel in ("#onetrust-accept-btn-handler", "#onetrust-close-btn-container button"):
-                try:
-                    btn = page.locator(sel)
-                    if btn.count():
-                        btn.first.click(timeout=3000)
-                        page.wait_for_timeout(500)
-                        break
-                except Exception:
-                    pass  # banner pode nao aparecer; seguimos
+            # Banner OneTrust cobre a pagina e intercepta cliques: verifica
+            # e aceita ANTES de mexer no formulario.
+            _dismiss_onetrust_banner(page, wait_ms=3000)
             # reCAPTCHA v3 preenche o CaptchaToken sozinho; damos um tempo.
             page.wait_for_timeout(2500)
             page.fill('input[name="Username"]', config.tp_username)
             page.fill('input[name="Password"]', config.tp_pass)
-            page.click('button[type="submit"]')
+            # Re-check instantaneo antes do submit: o SDK da OneTrust pode
+            # ter injetado o banner entre o goto e este ponto.
+            if page.locator(_ONETRUST_BANNER).first.is_visible():
+                _dismiss_onetrust_banner(page, wait_ms=0)
+            _click_submit(page)
 
             # Espera o cookie aparecer (redirect pos-login) ou erro na pagina.
             cookie_value = None

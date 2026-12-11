@@ -91,6 +91,8 @@ python -m uvicorn src.main:app --host 127.0.0.1 --port 8000
 |---|---|
 | `TP_SESSION_COOKIE` | valor do cookie `Production_tpAuth` |
 | `TP_ATHLETE_ID` | ID numérico do atleta no TP |
+| `TP_THRESHOLD_HR` | LTHR (limiar de FC) configurado no TP, em BPM (padrão 179; usado para converter alvos de FC % do limiar em BPM absoluto no Intervals) |
+| `MAX_HR` | FC máxima do atleta em BPM (padrão 171; alvos de FC acima disso são capados) |
 | `INTERVALS_API_KEY` | chave de API do Intervals.icu |
 | `INTERVALS_ATHLETE_ID` | ID do atleta no Intervals.icu |
 | `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | bot e chat das notificações |
@@ -98,6 +100,7 @@ python -m uvicorn src.main:app --host 127.0.0.1 --port 8000
 | `SYNC_INTERVAL_MINUTES` | intervalo do job de ida (padrão 15) |
 | `INTERVALS_POLL_MINUTES` | sondagem de concluídos (padrão 15; `0` desativa) |
 | `INTERVALS_WEBHOOK_SECRET` | segredo do webhook (vazio = sem verificação) |
+| `SHOE_WATCH` | nome do tênis acompanhado na tabela de km (padrão "Leili 1.0") |
 | `PORT` | porta local (padrão 8000; Docker ignora, usa 8000 interno) |
 
 ## Rodando na VPS (Ubuntu, Docker)
@@ -130,3 +133,47 @@ docker compose restart          # após mudar o .env (ex.: cookie novo do TP)
   15 min), até o erro mudar — mesma ideia do script legacy.
 - Treinos do TP **sem estrutura** não geram `.fit` no endpoint `fordevice/fit`;
   o erro é logado e notificado (o treino continua aparecendo no TP normalmente).
+
+## Quilometragem do tênis (`data/leili_km_history.csv`)
+
+O bot mantém uma **tabela simples em CSV** com a quilometragem acumulada do
+tênis acompanhado (padrão: **Leili 1.0**, configurável em `SHOE_WATCH` no
+`.env`). Não usa Excel nem Google Sheets — só arquivos no servidor:
+
+```
+data/leili_km_history.csv   # a tabela (fonte da verdade, uma linha por dia)
+data/leili_km_history.txt   # o mesmo em texto legível
+```
+
+- **Fonte do valor:** o campo `actualDistance` do equipamento no próprio
+  TrainingPeaks (`GET /fitness/v1/athletes/{id}/equipment`), que o TP recalcula
+  a cada treino vinculado ao tênis — a tabela nunca desanda.
+- **Quando atualiza:** a cada ciclo de sincronização (job `shoe_km_update`) e
+  logo após cada treino concluído subir ao TP. Se o km não mudou, nada é
+  gravado nem notificado.
+- **Regras:** uma linha por dia (treinos no mesmo dia atualizam a linha);
+  delta = hoje − último dia anterior; se o TP devolver um valor menor, o
+  maior é mantido (contador de tênis não anda para trás).
+- **Notificação:** quando o km muda, vai uma mensagem ao Telegram com o
+  acumulado, o delta do dia e o nº de treinos.
+
+Manual (a qualquer momento, local ou dentro do container):
+
+```bash
+python track_leili.py                 # consulta o TP e atualiza a tabela
+python track_leili.py --check         # só consulta, não grava
+python track_leili.py --no-telegram   # atualiza sem notificar
+# no Docker:
+docker compose exec treino-sync python track_leili.py
+```
+
+Exemplo de conteúdo:
+
+```
+date,equipment_id,equipment_name,km_total,km_delta,n_workouts
+2026-12-09,1310713,Leili 1.0,500.66,500.66,44
+```
+
+Módulos: `src/km_log.py` (persistência CSV/TXT atômica) e `src/shoe_km.py`
+(consulta ao TP + regras). A variável `SHOE_WATCH` do `.env` define o tênis
+acompanhado (case-insensitive; vários separados por vírgula).

@@ -11,7 +11,7 @@ import requests
 
 from . import workout_builder
 from .config import config
-from .tp_api import INTERVALS_RUN_TYPES
+from .tp_api import activity_kind
 
 log = logging.getLogger("bot_corrida.intervals")
 
@@ -47,6 +47,7 @@ def upload_planned_fit(
     start_date_local: str,
     external_id: str,
     tp_structure: dict | None = None,
+    velocity_planned: float | None = None,
 ) -> list:
     """Cria (ou atualiza) um treino planejado no calendario do Intervals.icu.
 
@@ -95,15 +96,22 @@ def upload_planned_fit(
     # workout_doc + description JUNTOS corrige os dois sem apagar o doc
     # (PUT so com description APAGA o workout_doc -- verificado na API real).
     if tp_structure:
-        doc = workout_builder.convert_tp_structure(tp_structure)
+        doc = workout_builder.convert_tp_structure(tp_structure, velocity_planned)
         steps = doc.get("steps", [])
         if steps:
-            description = workout_builder.build_description(steps)
             event_id = created[0]["id"] if created else None
             if event_id:
+                payload = {"workout_doc": doc}
+                # Treino por DISTANCIA: mandar 'description' junto faz o
+                # Intervals RECUSAR o workout_doc inteiro (steps gravado vazio
+                # -- bug do Treino de Subida, verificado na API real). Para
+                # esses deixamos a description derivada do FIT (que e correta).
+                # Para treino por tempo, mandamos a description limpa de sempre.
+                if workout_builder.total_distance_m(steps) <= 0:
+                    payload["description"] = workout_builder.build_description(steps)
                 put = requests.put(
                     f"{BASE_URL}/athlete/{config.intervals_athlete_id}/events/{event_id}",
-                    json={"workout_doc": doc, "description": description},
+                    json=payload,
                     auth=_auth(),
                     headers=HEADERS,
                     timeout=TIMEOUT,
@@ -111,7 +119,8 @@ def upload_planned_fit(
                 if put.ok:
                     log.info(
                         "workout_doc aplicado: %d etapas expandidas | %s",
-                        workout_builder.count_expanded_steps(steps), description,
+                        workout_builder.count_expanded_steps(steps),
+                        payload.get("description", "(description mantida do FIT)"),
                     )
                 else:
                     log.error(
@@ -148,16 +157,15 @@ def download_activity_fit(activity_id) -> bytes:
 
 
 def list_recent_activities(days_back: int) -> list:
-    """Lista atividades concluidas de CORRIDA que comecaram nos ultimos N dias.
+    """Lista atividades concluidas de CORRIDA e FORCA dos ultimos N dias.
 
     Plano B do webhook: webhooks do Intervals.icu exigem um OAuth app
     configurado; com API key pessoal nao ha webhook, entao sondamos a lista
     de atividades periodicamente para nao perder treinos concluidos.
 
-    REGRA DO BOT: so corrida interessa. Filtramos pelo campo 'type' da
-    atividade (Run/VirtualRun/TrailRun); atividades 'Workout' genericas
-    (tipo do HUAWEI Health etc.) tambem entram, pois o FIT carrega o
-    esporte real e o TP o preenche ao processar o arquivo.
+    REGRA DO BOT: sobem corrida (Run/VirtualRun/TrailRun) e treino de
+    forca/academia (o Huawei Health sobe a musculacao como 'Workout' generico).
+    Bike/Swim/Pilates etc. sao ignorados.
 
     A API exige o parametro 'oldest' (data de corte). O formato aceito e a
     data simples YYYY-MM-DD (ISO com hora/timezone e rejeitado com 422).
@@ -172,12 +180,7 @@ def list_recent_activities(days_back: int) -> list:
     # Alguns endpoints retornam lista direta; outros, objeto com campo.
     activities = data if isinstance(data, list) else data.get("activities", [])
 
-    def _is_run(act: dict) -> bool:
-        t = act.get("type")
-        # 'Workout' generico: esporte real vem do FIT; nao descartamos.
-        if t in INTERVALS_RUN_TYPES or t == "Workout":
-            return True
-        # Bike/Ride, Swim etc. sao explicitamente ignorados.
-        return False
+    def _is_syncable(act: dict) -> bool:
+        return activity_kind(act.get("type")) is not None
 
-    return [a for a in activities if _is_run(a)]
+    return [a for a in activities if _is_syncable(a)]

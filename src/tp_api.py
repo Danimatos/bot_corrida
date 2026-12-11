@@ -36,12 +36,28 @@ THROTTLE_SECONDS = 0.15  # pausa minima entre chamadas (educado com a API)
 TP_TYPE_TO_INTERVALS = {1: "Swim", 2: "Ride", 3: "Run", 13: "Walk", 9: "WeightTraining", 29: "WeightTraining"}
 INTERVALS_TO_TP_TYPE = {"Swim": 1, "Ride": 2, "Run": 3, "Walk": 13, "WeightTraining": 9}
 
-# REGRA DE NEGOCIO: este bot sincroniza APENAS treinos de CORRIDA.
-# No TrainingPeaks o esporte Run tem workoutTypeValueId == 3.
-# Bike (2), Swim (1), WeightTraining (9/29), Walk (13) etc. sao ignorados.
+# REGRA DE NEGOCIO: este bot sincroniza treinos de CORRIDA e de FORCA/academia.
+# No TrainingPeaks: Run = workoutTypeValueId 3; WeightTraining = 9 (29 tambem).
+# Bike (2), Swim (1), Walk (13) etc. sao ignorados.
 TP_RUN_TYPE_ID = 3
+TP_WEIGHT_TRAINING_TYPE_ID = 9
 # Nomes de tipo de atividade no Intervals.icu que consideramos corrida.
 INTERVALS_RUN_TYPES = {"Run", "VirtualRun", "TrailRun"}
+# Nomes de tipo no Intervals.icu que consideramos treino de forca/academia.
+# O Huawei Health sobe a musculacao como "Workout" (generico, FIT sport generic).
+INTERVALS_STRENGTH_TYPES = {"Workout", "WeightTraining", "StrengthTraining", "Strength"}
+
+
+def activity_kind(act_type: str | None) -> str | None:
+    """Classifica o tipo de atividade do Intervals: 'run', 'strength' ou None.
+
+    None = tipo que este bot NAO sincroniza (bike, swim, pilates, yoga etc.).
+    """
+    if act_type in INTERVALS_RUN_TYPES:
+        return "run"
+    if act_type in INTERVALS_STRENGTH_TYPES:
+        return "strength"
+    return None
 
 _token_lock = threading.Lock()
 _access_token: str | None = None
@@ -214,16 +230,17 @@ def workout_has_file(workout_id) -> bool:
     return len(infos) > 0
 
 
-def find_planned_workout_for_day(day: str) -> dict | None:
-    """Acha o treino PLANEJADO de corrida, sem arquivo anexado, na data dada.
+def find_planned_workout_for_day(day: str, workout_type_id: int = TP_RUN_TYPE_ID) -> dict | None:
+    """Acha o treino PLANEJADO do tipo dado, sem arquivo anexado, na data dada.
 
     Fluxo (conforme pedido): consultar o calendario do TP para o dia do treino
-    concluido e localizar o workoutId do treino de Run ainda sem arquivo. Esse
-    id e o que usamos na URL do upload para ANEXAR ao planejado em vez de criar
-    um treino novo.
+    concluido e localizar o workoutId do treino ainda sem arquivo. Esse id e o
+    que usamos na URL do upload para ANEXAR ao planejado em vez de criar um
+    treino novo.
 
-    Criterios: mesmo dia, workoutTypeValueId == 3 (Run), sem dados de execucao
-    (totalTime/tssActual vazios) e workoutDeviceFileInfos vazio.
+    Criterios: mesmo dia, workoutTypeValueId == workout_type_id (Run ou
+    WeightTraining), sem dados de execucao (totalTime/tssActual vazios) e
+    workoutDeviceFileInfos vazio.
     Retorna o dict do workout, ou None se nao houver candidato.
     """
     day = str(day)[:10]
@@ -236,8 +253,8 @@ def find_planned_workout_for_day(day: str) -> dict | None:
 
     candidates = []
     for w in workouts:
-        if w.get("workoutTypeValueId") != TP_RUN_TYPE_ID:
-            continue  # so corrida
+        if w.get("workoutTypeValueId") != workout_type_id:
+            continue  # so o tipo pedido
         if str(w.get("workoutDay", ""))[:10] != day:
             continue
         # Ja executado? (tem tempo real ou TSS real) -> nao e o planejado vazio
@@ -288,17 +305,27 @@ def workout_name(w: dict) -> str:
     return w.get("title") or w.get("description") or f"Treino {w.get('workoutId')}"
 
 
+# Horario padrao quando o TP nao tem startTimePlanned. Usamos 18:00 (e nao
+# 00:00) para que o treino de HOJE fique "no futuro" durante o dia: a
+# integracao Huawei do Intervals so envia UM treino por vez (o "proximo"
+# futuro), entao com 00:00 o treino de hoje ja nasce "no passado" e nunca
+# sobe para o relogio.
+_DEFAULT_WORKOUT_TIME = "18:00:00"
+
+
 def workout_start_local(w: dict) -> str:
     """Data/hora local do treino no formato aceito pelo Intervals.icu.
 
     O TP manda workoutDay como 'YYYY-MM-DDT00:00:00'; se houver hora planejada
-    (startTimePlanned), usamos ela para o evento cair no horario certo.
+    (startTimePlanned), usamos ela para o evento cair no horario certo. Senao
+    usamos um horario padrao (ver _DEFAULT_WORKOUT_TIME) para o treino de hoje
+    nao nascer "no passado".
     """
     start = w.get("startTimePlanned")
     if start:
         return str(start)[:19]  # corta timezone/milissegundos -> hora local naive
     day = str(w.get("workoutDay", ""))[:10]
-    return f"{day}T00:00:00"
+    return f"{day}T{_DEFAULT_WORKOUT_TIME}"
 
 
 def workout_type(w: dict) -> str:
@@ -388,17 +415,18 @@ def upload_completed_fit(
     filename: str,
     workout_day: str | None = None,
     title: str | None = None,
+    workout_type_id: int = TP_RUN_TYPE_ID,
 ) -> dict:
-    """Anexa o .fit de um treino CONCLUIDO de corrida ao treino PLANEJADO do TP.
+    """Anexa o .fit de um treino CONCLUIDO ao treino PLANEJADO do TP.
 
     Fluxo (o que o app web faz):
-      1. Localiza o treino planejado do dia: mesma data, tipo Run e sem arquivo
-         anexado ainda (find_planned_workout_for_day).
+      1. Localiza o treino planejado do dia: mesma data, tipo workout_type_id e
+         sem arquivo anexado ainda (find_planned_workout_for_day).
       2. Anexa o .fit direto nesse treino via .../workouts/{id}/filedata.
          O TP processa o arquivo e preenche FC, TSS, distancia, cadencia etc.
          no proprio treino planejado -- NAO cria um treino novo.
 
-    Se nao houver treino planejado disponivel no dia (corrida espontanea, ou o
+    Se nao houver treino planejado disponivel no dia (treino espontaneo, ou o
     planejado ja tem arquivo), criamos um workout novo como fallback para nao
     perder o registro, e sinalizamos isso no retorno ('attached_to_planned').
     """
@@ -406,7 +434,7 @@ def upload_completed_fit(
         workout_day = date.today().isoformat()
     day = str(workout_day)[:10]
 
-    planned = find_planned_workout_for_day(day)
+    planned = find_planned_workout_for_day(day, workout_type_id)
 
     if planned is not None:
         planned_id = planned.get("workoutId")
@@ -439,9 +467,9 @@ def upload_completed_fit(
             result["_attached_to_planned"] = False
         return result
 
-    # Fallback: sem treino planejado de corrida disponivel nesse dia.
+    # Fallback: sem treino planejado disponivel nesse dia.
     log.warning(
-        "Nenhum treino planejado de corrida sem arquivo em %s; criando workout novo "
+        "Nenhum treino planejado sem arquivo em %s; criando workout novo "
         "para nao perder o registro de %s.", day, filename,
     )
     # O corpo PRECISA repetir o athleteId da URL (o TP valida e devolve 400
@@ -453,7 +481,7 @@ def upload_completed_fit(
         json={
             "athleteId": int(config.tp_athlete_id),
             "workoutDay": shell_day,
-            "workoutTypeValueId": TP_RUN_TYPE_ID,
+            "workoutTypeValueId": workout_type_id,
             "title": title or filename,
         },
     )

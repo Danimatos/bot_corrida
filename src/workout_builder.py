@@ -46,6 +46,8 @@ LABELS PT-BR (pedido do usuario, conforme app Huawei Health):
 import json
 import logging
 
+from .config import config
+
 log = logging.getLogger("bot_corrida.workout_builder")
 
 # intensityClass do TP -> intensity do Intervals
@@ -111,33 +113,51 @@ def _target(step: dict, primary_metric: str) -> dict | None:
             return {"pace": {"units": "%pace", "value": round(float(t_min), 1)}}
         return {"pace": {"units": "%pace", "start": float(t_min), "end": float(t_max)}}
     if primary_metric == "percentOfThresholdHr":
-        # % do LTHR do TP -> % do LTHR do Intervals (limiares sao diferentes:
-        # TP 179 vs Intervals 155; o % e do limiar de cada sistema)
-        if t_max is None or t_max == t_min:
-            return {"hr": {"units": "%lthr", "value": round(float(t_min), 1)}}
-        return {"hr": {"units": "%lthr", "start": float(t_min), "end": float(t_max)}}
+        # TP manda % do limiar de FC (LTHR). Convertemos para BPM ABSOLUTO
+        # usando o LTHR do TP (TP_THRESHOLD_HR), e CAPAMOS na FC maxima do
+        # atleta (MAX_HR, exame de esteira): o Huawei usa a FC maxima como base
+        # e recusa valores acima dela. Ex: subida 105-115% do limiar 179 vira
+        # 188-206, mas fica em 171.
+        lthr = config.tp_threshold_hr
+        max_hr = config.max_hr
+        lo = min(round(float(t_min) * lthr / 100.0), max_hr)
+        hi = round(float(t_max) * lthr / 100.0) if t_max is not None else None
+        if hi is not None:
+            hi = min(hi, max_hr)
+        if hi is None or hi == lo:
+            return {"hr": {"units": "bpm", "value": lo}}
+        return {"hr": {"units": "bpm", "start": lo, "end": hi}}
     # metricas nao suportadas (power etc.): sem alvo, so duracao
     return None
 
 
-def _duration(step: dict) -> dict:
-    """Length do TP -> duration/distance do workout_doc."""
+def _duration(step: dict, velocity_planned: float | None = None) -> dict:
+    """Length do TP -> duration/distance do workout_doc.
+
+    Passo por DISTANCIA tambem ganha uma 'duration' estimada (distancia /
+    velocidade planejada): sem isso o Intervals RECUSA o workout_doc inteiro
+    quando o FIT foi enviado antes (steps gravado vazio) -- bug do Treino de
+    Subida. A duracao e so estimativa (o atleta corre ate cobrir a distancia).
+    """
     length = step.get("length") or {}
     val = length.get("value")
     unit = length.get("unit")
     if unit == "second" and val:
         return {"duration": int(val)}
     if unit == "meter" and val:
-        return {"distance": float(val)}
+        out = {"distance": float(val)}
+        if velocity_planned and float(velocity_planned) > 0:
+            out["duration"] = int(round(float(val) / float(velocity_planned)))
+        return out
     return {}
 
 
-def _convert_step(step: dict, primary_metric: str) -> dict:
+def _convert_step(step: dict, primary_metric: str, velocity_planned: float | None = None) -> dict:
     intensity = _intensity(step.get("intensityClass"))
     out = {
         "text": _label(step, intensity),
         "intensity": intensity,
-        **_duration(step),
+        **_duration(step, velocity_planned),
     }
     # Passo aberto (termina apertando volta): o TP marca openDuration=true.
     # No Intervals isso e "until_lap_press": true (verificado na API).
@@ -149,13 +169,16 @@ def _convert_step(step: dict, primary_metric: str) -> dict:
     return out
 
 
-def convert_tp_structure(structure: dict) -> dict:
+def convert_tp_structure(structure: dict, velocity_planned: float | None = None) -> dict:
     """Estrutura JSON do TP -> workout_doc do Intervals.icu.
 
     Percorre os blocos de topo (step/repetition) recursivamente, preservando
     os blocos de repeticao (reps+steps) em vez de expandi-los: o Intervals
     entende blocos com "reps" e e assim que a contagem de etapas fica certa
     no relogio (5x2 passos internos = 10 etapas, nao 2).
+
+    velocity_planned (m/s) e usado para estimar a duracao de passos por
+    distancia (ver _duration).
     """
     if isinstance(structure, str):
         structure = json.loads(structure)
@@ -168,25 +191,30 @@ def convert_tp_structure(structure: dict) -> dict:
         if itype == "repetition":
             reps = (item.get("length") or {}).get("value") or 1
             inner = [
-                _convert_step(s, primary_metric)
+                _convert_step(s, primary_metric, velocity_planned)
                 for s in (item.get("steps") or [])
             ]
-            # duration do bloco = passos internos VEZES o numero de repeticoes
-            # (ex: 5x[30s+30s] = 300s -- e o total do treino que o TP mostra;
-            #  somar uma vez so deixa a duracao total errada)
-            inner_secs = sum(s.get("duration", 0) for s in inner)
-            steps.append({
+            # Total do bloco = passos internos VEZES o numero de repeticoes.
+            # Bloco pode levar distance E duration juntos (treino por distancia
+            # estima a duracao) ou so duration (treino por tempo).
+            block = {
                 "reps": int(reps),
                 "text": f"{int(reps)}x",
-                "duration": int(reps) * inner_secs,
                 "steps": inner,
-            })
+            }
+            inner_secs = sum(s.get("duration", 0) for s in inner)
+            inner_meters = sum(s.get("distance", 0) for s in inner)
+            if inner_meters:
+                block["distance"] = int(reps) * inner_meters
+            if inner_secs:
+                block["duration"] = int(reps) * inner_secs
+            steps.append(block)
         elif itype == "step":
             for s in (item.get("steps") or []):
-                steps.append(_convert_step(s, primary_metric))
+                steps.append(_convert_step(s, primary_metric, velocity_planned))
         else:
             # bloco sem tipo conhecido: trata como passo simples
-            steps.append(_convert_step(item, primary_metric))
+            steps.append(_convert_step(item, primary_metric, velocity_planned))
 
     return {"steps": steps, "locales": [], "options": {}}
 
@@ -210,11 +238,23 @@ def total_duration_secs(steps: list) -> int:
     return int(sum(s.get("duration", 0) for s in steps))
 
 
+def total_distance_m(steps: list) -> float:
+    """Distancia total em metros (blocos reps ja trazem a distance somada)."""
+    return float(sum(s.get("distance", 0) for s in steps))
+
+
 def build_description(steps: list) -> str:
-    """Descricao limpa pedida: "Duração total: 55:00 | 45 etapas".
+    """Descricao limpa pedida: "Duração total: 55:00 | 45 etapas" para treino
+    por tempo, ou "Distância total: 7,30 km | 26 etapas" para treino por
+    distancia (ex: Treino de Subida, com passos em metros).
 
     Substitui a descricao antiga que repetia o treino inteiro em texto.
     """
+    n = count_expanded_steps(steps)
+    dist = total_distance_m(steps)
+    if dist:
+        km = dist / 1000.0
+        return f"Distância total: {km:.2f} km | {n} etapas".replace(".", ",")
     total = total_duration_secs(steps)
     mm, ss = divmod(total, 60)
-    return f"Duração total: {mm}:{ss:02d} | {count_expanded_steps(steps)} etapas"
+    return f"Duração total: {mm}:{ss:02d} | {n} etapas"

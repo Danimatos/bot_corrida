@@ -19,6 +19,10 @@ RUN apt-get update \
 
 COPY src/ ./src/
 
+# CLI manual da tabela de km do tenis (roda dentro do container:
+#   docker compose exec treino-sync python track_leili.py )
+COPY track_leili.py ./
+
 # Pasta de estado/cache (montada como volume no compose)
 RUN mkdir -p /app/data
 

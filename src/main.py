@@ -9,12 +9,12 @@
 """
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from . import auth, intervals_api, tp_api
+from . import auth, intervals_api, shoe_km, tp_api
 from .config import config
 from .notify import send_telegram_msg
 from . import state
@@ -61,6 +61,7 @@ def sync_tp_to_intervals() -> None:
                     start_date_local=tp_api.workout_start_local(w),
                     external_id=f"tp-{workout_id}",
                     tp_structure=w.get("structure"),
+                    velocity_planned=w.get("velocityPlanned"),
                 )
                 state.mark_synced("tp_to_intervals", workout_id, signature)
                 sent += 1
@@ -98,22 +99,39 @@ def sync_tp_to_intervals() -> None:
 def _upload_completed_to_tp(activity: dict) -> None:
     """Baixa o .fit da atividade concluida no Intervals e sobe no TP.
 
-    REGRA DO BOT: so atividades de corrida sobem ao TP (o filtro por tipo
-    fica em intervals_api.list_recent_activities / no webhook).
+    REGRA DO BOT: sobem corrida e treino de forca/academia (o filtro por tipo
+    fica em intervals_api.list_recent_activities / no webhook). Treino de forca
+    nao gera o aviso detalhado de "anexado/criado": so confirma "sincronizado".
     """
     activity_id = activity["id"]
     signature = str(activity_id)  # id da atividade e imutavel
     if state.already_synced("intervals_to_tp", activity_id, signature):
         log.info("Atividade %s ja sincronizada; ignorando.", activity_id)
         return
+
+    kind = tp_api.activity_kind(activity.get("type"))
+    workout_type_id = (
+        tp_api.TP_WEIGHT_TRAINING_TYPE_ID
+        if kind == "strength"
+        else tp_api.TP_RUN_TYPE_ID
+    )
+
     fit_bytes = intervals_api.download_activity_fit(activity_id)
     result = tp_api.upload_completed_fit(
         fit_bytes,
         filename=f"intervals-{activity_id}.fit",
         workout_day=activity.get("start_date_local") or activity.get("start_time"),
         title=activity.get("name"),
+        workout_type_id=workout_type_id,
     )
     state.mark_synced("intervals_to_tp", activity_id, signature)
+
+    if kind == "strength":
+        # Treino de forca: os treinadores so querem saber se foi realizado.
+        # Mensagem simples, sem nome/ID nem explicacao de "criado/anexado".
+        log.info("Intervals->TP OK: treino de forca %s sincronizado.", activity_id)
+        send_telegram_msg("✅ <b>Treino de força sincronizado com sucesso!</b>")
+        return
 
     attached = result.get("_attached_to_planned")
     if attached:
@@ -128,6 +146,13 @@ def _upload_completed_to_tp(activity: dict) -> None:
         f"✅ <b>Treino concluído sincronizado!</b>\n"
         f"🏃 <code>{activity.get('name') or activity_id}</code> — {destino}."
     )
+
+    # Quilometragem do tenis: o TP recalculou a distancia do equipamento apos
+    # este treino; grava a linha do dia na tabela (data/leili_km_history.csv).
+    try:
+        shoe_km.update_watched_shoes(notify=True)
+    except Exception as e:
+        log.error("Falha ao atualizar tabela de km do tenis: %s", e)
 
 
 @app.post("/webhook/intervals")
@@ -158,11 +183,11 @@ async def webhook_intervals(request: Request) -> dict:
         activity_id = activity.get("id")
         if not activity_id:
             continue
-        # REGRA DO BOT: so corrida sobe ao TP. 'Workout' generico passa
-        # (esporte real vem do FIT); Bike/Swim etc. sao ignorados.
+        # REGRA DO BOT: sobem corrida e treino de forca/academia.
+        # Bike/Swim/Pilates etc. sao ignorados.
         act_type = activity.get("type")
-        if act_type not in tp_api.INTERVALS_RUN_TYPES and act_type != "Workout":
-            log.info("Webhook: atividade %s e %s (nao corrida); ignorando.", activity_id, act_type)
+        if tp_api.activity_kind(act_type) is None:
+            log.info("Webhook: atividade %s e %s (nao sincronizada); ignorando.", activity_id, act_type)
             continue
         try:
             _upload_completed_to_tp(activity)
@@ -238,6 +263,20 @@ def refresh_tp_cookie_job() -> None:
         )
 
 
+# ---------------------------------------------------------------- Km do tenis
+
+def update_shoe_km_job() -> None:
+    """Job: atualiza a tabela de km do tenis (data/leili_km_history.csv).
+
+    Consulta o TP (actualDistance do equipamento) e grava a linha do dia.
+    So notifica no Telegram quando o km muda em relacao ao ultimo registro.
+    """
+    try:
+        shoe_km.update_watched_shoes(notify=True)
+    except Exception as e:
+        log.error("Job de km do tenis falhou: %s", e)
+
+
 # ---------------------------------------------------------------- Ciclo de vida
 
 scheduler = BackgroundScheduler(timezone="UTC")
@@ -270,6 +309,17 @@ def on_startup() -> None:
             days=7,
             id="tp_cookie_refresh",
             next_run_time=datetime.now(timezone.utc),
+        )
+    # Quilometragem do tenis: a cada ciclo de sincronizacao, verifica se o TP
+    # registrou novos km e grava/atualiza a linha do dia na tabela
+    # (data/leili_km_history.csv). Primeira execucao 30s apos a subida.
+    if config.sync_interval_minutes > 0:
+        scheduler.add_job(
+            update_shoe_km_job,
+            "interval",
+            minutes=config.sync_interval_minutes,
+            id="shoe_km_update",
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
         )
     scheduler.start()
     log.info(

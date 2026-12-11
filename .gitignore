@@ -3,12 +3,10 @@
 # Colagem temporaria de cURL usada para extrair o cookie do TP (apagar depois)
 curl_paste.txt
 
-# Dados locais do serviço (cache de treinos, estado)
-data/*.json
-data/*.fit
-data/*.log
-# Cookie de sessao do TP renovado automaticamente (e um segredo)
-data/*.txt
+# Dados locais do serviço (cache de treinos, estado, km do tenis):
+# tudo em data/ e runtime do servidor, nada versionado
+data/*
+!data/.gitkeep
 
 # Python
 __pycache__/
@@ -21,3 +19,6 @@ venv/
 .idea/
 .vscode/
 .DS_Store
+
+# Backups de deploy criados na VPS
+backup_*/

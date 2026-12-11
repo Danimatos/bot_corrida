@@ -115,6 +115,26 @@ docker compose logs -f          # acompanhar logs
 docker compose restart          # após mudar o .env (ex.: cookie novo do TP)
 ```
 
+### Atualizando (deploy por git pull)
+
+A pasta do servidor (`/opt/treino-bot`) é um **clone deste repo**. O `.env`,
+o estado em `data/` e os backups `backup_*/` ficam de fora do git — um
+`pull` nunca sobrescreve nada de runtime:
+
+```bash
+ssh linveo
+cd /opt/treino-bot
+git pull                        # traz o código novo
+docker compose up -d --build    # reconstrói e reinicia
+curl -s http://localhost:8085/health
+```
+
+- Se um pull reclamar de conflito em arquivo rastreado, o arquivo mudou no
+  repo **e** no servidor — resolva com `git stash && git pull && git stash pop`
+  e confira antes de seguir.
+- `data/` é volume Docker: rebuild não apaga `sync_state.json`,
+  `tp_cookie.txt` nem a tabela de km do tênis.
+
 - Healthcheck: `http://localhost:8085/health`
 - Webhook (se tiver OAuth app): `http://SEU_HOST:8085/webhook/intervals`
 - O estado de dedup fica em `./data/sync_state.json` (volume), sobrevivendo a

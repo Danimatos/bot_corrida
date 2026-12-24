@@ -113,20 +113,23 @@ def _target(step: dict, primary_metric: str) -> dict | None:
             return {"pace": {"units": "%pace", "value": round(float(t_min), 1)}}
         return {"pace": {"units": "%pace", "start": float(t_min), "end": float(t_max)}}
     if primary_metric == "percentOfThresholdHr":
-        # TP manda % do limiar de FC (LTHR). Convertemos para BPM ABSOLUTO
-        # usando o LTHR do TP (TP_THRESHOLD_HR), e CAPAMOS na FC maxima do
-        # atleta (MAX_HR, exame de esteira): o Huawei usa a FC maxima como base
-        # e recusa valores acima dela. Ex: subida 105-115% do limiar 179 vira
-        # 188-206, mas fica em 171.
+        # TP manda % do limiar de FC (LTHR). Convertemos para % da FC maxima
+        # (%hr) usando TP_THRESHOLD_HR e MAX_HR (exame de esteira), capado em
+        # 100%: a Huawei usa % da FC maxima e recusa alvos em "bpm" com
+        # HTTP 400 ("The Strength ValueH is incorrect.").
+        # Ex: 70-86% de LTHR 179 -> 125-154 bpm -> 73-90% de MAX_HR 171;
+        # subida 105-115% de LTHR 179 -> capado em 171 bpm -> 100%.
         lthr = config.tp_threshold_hr
         max_hr = config.max_hr
-        lo = min(round(float(t_min) * lthr / 100.0), max_hr)
-        hi = round(float(t_max) * lthr / 100.0) if t_max is not None else None
-        if hi is not None:
-            hi = min(hi, max_hr)
+        lo_bpm = min(round(float(t_min) * lthr / 100.0), max_hr)
+        lo = min(round(lo_bpm * 100.0 / max_hr), 100)
+        hi = None
+        if t_max is not None:
+            hi_bpm = min(round(float(t_max) * lthr / 100.0), max_hr)
+            hi = min(round(hi_bpm * 100.0 / max_hr), 100)
         if hi is None or hi == lo:
-            return {"hr": {"units": "bpm", "value": lo}}
-        return {"hr": {"units": "bpm", "start": lo, "end": hi}}
+            return {"hr": {"units": "%hr", "value": lo}}
+        return {"hr": {"units": "%hr", "start": lo, "end": hi}}
     # metricas nao suportadas (power etc.): sem alvo, so duracao
     return None
 

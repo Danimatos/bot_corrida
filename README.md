@@ -99,14 +99,14 @@ python -m uvicorn src.main:app --host 127.0.0.1 --port 8000
 | `SYNC_DAYS_BACK` / `SYNC_DAYS_AHEAD` | janela do calendário (padrão 2 / 7 dias) |
 | `SYNC_INTERVAL_MINUTES` | intervalo do job de ida (padrão 15) |
 | `INTERVALS_POLL_MINUTES` | sondagem de concluídos (padrão 15; `0` desativa) |
-| `INTERVALS_WEBHOOK_SECRET` | segredo do webhook (vazio = sem verificação) |
+| `INTERVALS_WEBHOOK_SECRET` | segredo do webhook (vazio = webhook desativado, retorna 503) |
 | `SHOE_WATCH` | nome do tênis acompanhado na tabela de km (padrão "Leili 1.0") |
 | `PORT` | porta local (padrão 8000; Docker ignora, usa 8000 interno) |
 
 ## Rodando na VPS (Ubuntu, Docker)
 
 O serviço é isolado dos outros apps (ERP / Gestor Financeiro) e publica a
-**porta 8085**.
+**porta 8085 em `127.0.0.1`** (acessível apenas localmente ou via proxy reverso).
 
 ```bash
 # no servidor, dentro da pasta do projeto (com o .env preenchido)

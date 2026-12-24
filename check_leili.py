@@ -7,9 +7,10 @@ METROS (distancia acumulada pelo TP em cada item).
 """
 import json
 import logging
+import os
 import sys
 
-sys.path.insert(0, r"D:\desenvolvimento\bot_corrida")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 
@@ -30,7 +31,6 @@ def main() -> int:
     print(f"{'ID':<10} {'Nome':<30} {'Marca':<15} {'Km acumulado':>12} {'Aposentado':>10}")
     print("-" * 80)
     for e in items:
-        etype = "bike" if e.get("equipmentType") == 1 else "shoe"
         # 'actualDistance' em metros e a distancia realmente rodada;
         # 'distance' pode vir zerado na listagem
         actual_m = e.get("actualDistance") or 0

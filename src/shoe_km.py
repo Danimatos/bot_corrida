@@ -18,7 +18,7 @@ from datetime import date, timedelta
 
 from . import km_log, tp_api
 from .config import config
-from .notify import send_telegram_msg
+from .notify import escape_html, send_telegram_msg
 
 log = logging.getLogger("bot_corrida.shoe_km")
 
@@ -135,7 +135,7 @@ def update_one_shoe(shoe: dict, *, notify: bool = True) -> dict:
     if res["changed"] and notify:
         try:
             send_telegram_msg(
-                f"👟 <b>{name}</b> — {km:.2f} km acumulados\n"
+                f"👟 <b>{escape_html(name)}</b> — {km:.2f} km acumulados\n"
                 f"📅 {res['date']} | +{res['km_delta']:.2f} km no dia "
                 f"({res['n_workouts']} treinos no total)"
             )

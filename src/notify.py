@@ -8,6 +8,11 @@ from .config import config
 log = logging.getLogger("bot_corrida.notify")
 
 
+def escape_html(value: object) -> str:
+    """Escapa texto dinamico para uso seguro com parse_mode='HTML'."""
+    return html.escape(str(value), quote=False)
+
+
 def send_telegram_msg(message: str) -> None:
     """Envia mensagem HTML ao chat configurado. Falhas nao propagam (so logam)."""
     token = config.telegram_token

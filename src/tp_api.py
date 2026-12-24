@@ -60,6 +60,7 @@ def activity_kind(act_type: str | None) -> str | None:
     return None
 
 _token_lock = threading.Lock()
+_throttle_lock = threading.Lock()
 _access_token: str | None = None
 _token_expires_at: float = 0.0
 _last_request_at: float = 0.0
@@ -180,20 +181,22 @@ def _get_token() -> str:
 
 def _throttle() -> None:
     global _last_request_at
-    wait = THROTTLE_SECONDS - (time.time() - _last_request_at)
-    if wait > 0:
-        time.sleep(wait)
-    _last_request_at = time.time()
+    with _throttle_lock:
+        wait = THROTTLE_SECONDS - (time.time() - _last_request_at)
+        if wait > 0:
+            time.sleep(wait)
+        _last_request_at = time.time()
 
 
 def _request(method: str, path: str, *, accept: str = "application/json", **kwargs) -> requests.Response:
     """Chamada autenticada com Bearer; em 401 troca o token e tenta 1x."""
+    extra_headers = kwargs.pop("extra_headers", None) or {}
     for attempt in (1, 2):
         _throttle()
         headers = {
             "Authorization": f"Bearer {_get_token()}",
             "Accept": accept,
-            **kwargs.pop("extra_headers", {}),
+            **extra_headers,
         }
         resp = requests.request(
             method, f"{BASE_URL}{path}", headers=headers, timeout=TIMEOUT, **kwargs

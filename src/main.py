@@ -7,25 +7,88 @@
   Intervals exigem OAuth app, existe tambem um job de sondagem (plano B).
 - Notificacoes de sucesso/erro vao para o Telegram.
 """
+import hmac
 import logging
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from . import auth, intervals_api, shoe_km, tp_api
 from .config import config
-from .notify import send_telegram_msg
+from .notify import escape_html, send_telegram_msg
 from . import state
 
 log = logging.getLogger("bot_corrida.main")
 
-app = FastAPI(title="bot_corrida", docs_url=None, redoc_url=None)
+scheduler = BackgroundScheduler(timezone="UTC")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Ida: a cada SYNC_INTERVAL_MINUTES (padrao 15)
+    scheduler.add_job(
+        sync_tp_to_intervals,
+        "interval",
+        minutes=config.sync_interval_minutes,
+        id="tp_to_intervals",
+        next_run_time=datetime.now(timezone.utc),  # primeira execucao logo apos a subida
+    )
+    # Volta (plano B): sondagem de atividades concluidas
+    if config.intervals_poll_minutes > 0:
+        scheduler.add_job(
+            poll_completed_activities,
+            "interval",
+            minutes=config.intervals_poll_minutes,
+            id="intervals_poll",
+        )
+    # Manutencao: renova o cookie do TP a cada 7 dias (primeira execucao na
+    # subida, para ja partir de um cookie fresco se houver credenciais).
+    if config.tp_username and config.tp_pass:
+        scheduler.add_job(
+            refresh_tp_cookie_job,
+            "interval",
+            days=7,
+            id="tp_cookie_refresh",
+            next_run_time=datetime.now(timezone.utc),
+        )
+    # Quilometragem do tenis: a cada ciclo de sincronizacao, verifica se o TP
+    # registrou novos km e grava/atualiza a linha do dia na tabela
+    # (data/leili_km_history.csv). Primeira execucao 30s apos a subida.
+    if config.sync_interval_minutes > 0:
+        scheduler.add_job(
+            update_shoe_km_job,
+            "interval",
+            minutes=config.sync_interval_minutes,
+            id="shoe_km_update",
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
+        )
+    scheduler.start()
+    log.info(
+        "Servico iniciado. Ida TP->Intervals a cada %d min; sondagem Intervals a cada %d min; "
+        "renovacao do cookie TP: %s.",
+        config.sync_interval_minutes,
+        config.intervals_poll_minutes,
+        "a cada 7 dias" if (config.tp_username and config.tp_pass) else "desativada (sem TP_USERNAME/TP_PASS)",
+    )
+    send_telegram_msg("🖥️ <b>bot_corrida acordou!</b> 🏃‍♂️💨")
+    try:
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
+        log.info("Servico encerrado.")
+
+
+app = FastAPI(title="bot_corrida", docs_url=None, redoc_url=None, lifespan=lifespan)
 
 # Evita dois ciclos de sincronizacao rodando juntos (job lento + timer curto)
 _sync_lock = threading.Lock()
 _backfill_lock = threading.Lock()
+# Serializa uploads Intervals->TP entre webhook e sondagem (evita duplicidade)
+_upload_lock = threading.Lock()
 
 # Supressao de alertas repetidos (ideia do legacy tp_sync_pc.py):
 # se uma atividade falha e continua falhando igual a cada sondagem,
@@ -77,8 +140,8 @@ def sync_tp_to_intervals() -> None:
                 failed += 1
                 log.error("TP->Intervals FALHOU workout %s: %s", workout_id, e)
                 send_telegram_msg(
-                    f"❌ Falha ao enviar treino <code>{tp_api.workout_name(w)}</code> "
-                    f"({workout_id}) do TP para o Intervals.icu: <code>{e}</code>"
+                    f"❌ Falha ao enviar treino <code>{escape_html(tp_api.workout_name(w))}</code> "
+                    f"({escape_html(workout_id)}) do TP para o Intervals.icu: <code>{escape_html(e)}</code>"
                 )
 
         log.info("Ciclo concluido: %d enviados, %d ja sincronizados, %d falhas.", sent, skipped, failed)
@@ -89,7 +152,7 @@ def sync_tp_to_intervals() -> None:
             )
     except Exception as e:
         log.error("Erro no ciclo TP->Intervals: %s", e)
-        send_telegram_msg(f"❌ Erro no ciclo TP ➔ Intervals: <code>{e}</code>")
+        send_telegram_msg(f"❌ Erro no ciclo TP ➔ Intervals: <code>{escape_html(e)}</code>")
     finally:
         _sync_lock.release()
 
@@ -103,56 +166,57 @@ def _upload_completed_to_tp(activity: dict) -> None:
     fica em intervals_api.list_recent_activities / no webhook). Treino de forca
     nao gera o aviso detalhado de "anexado/criado": so confirma "sincronizado".
     """
-    activity_id = activity["id"]
-    signature = str(activity_id)  # id da atividade e imutavel
-    if state.already_synced("intervals_to_tp", activity_id, signature):
-        log.info("Atividade %s ja sincronizada; ignorando.", activity_id)
-        return
+    with _upload_lock:
+        activity_id = activity["id"]
+        signature = str(activity_id)  # id da atividade e imutavel
+        if state.already_synced("intervals_to_tp", activity_id, signature):
+            log.info("Atividade %s ja sincronizada; ignorando.", activity_id)
+            return
 
-    kind = tp_api.activity_kind(activity.get("type"))
-    workout_type_id = (
-        tp_api.TP_WEIGHT_TRAINING_TYPE_ID
-        if kind == "strength"
-        else tp_api.TP_RUN_TYPE_ID
-    )
-
-    fit_bytes = intervals_api.download_activity_fit(activity_id)
-    result = tp_api.upload_completed_fit(
-        fit_bytes,
-        filename=f"intervals-{activity_id}.fit",
-        workout_day=activity.get("start_date_local") or activity.get("start_time"),
-        title=activity.get("name"),
-        workout_type_id=workout_type_id,
-    )
-    state.mark_synced("intervals_to_tp", activity_id, signature)
-
-    if kind == "strength":
-        # Treino de forca: os treinadores so querem saber se foi realizado.
-        # Mensagem simples, sem nome/ID nem explicacao de "criado/anexado".
-        log.info("Intervals->TP OK: treino de forca %s sincronizado.", activity_id)
-        send_telegram_msg("✅ <b>Treino de força sincronizado com sucesso!</b>")
-        return
-
-    attached = result.get("_attached_to_planned")
-    if attached:
-        destino = f"anexado ao treino planejado (ID {result.get('_planned_workout_id')})"
-    else:
-        destino = (
-            "criado como treino novo no TP (nenhum planejado de corrida sem arquivo "
-            f"naquele dia; ID {result.get('_planned_workout_id')})"
+        kind = tp_api.activity_kind(activity.get("type"))
+        workout_type_id = (
+            tp_api.TP_WEIGHT_TRAINING_TYPE_ID
+            if kind == "strength"
+            else tp_api.TP_RUN_TYPE_ID
         )
-    log.info("Intervals->TP OK: atividade %s - %s", activity_id, destino)
-    send_telegram_msg(
-        f"✅ <b>Treino concluído sincronizado!</b>\n"
-        f"🏃 <code>{activity.get('name') or activity_id}</code> — {destino}."
-    )
 
-    # Quilometragem do tenis: o TP recalculou a distancia do equipamento apos
-    # este treino; grava a linha do dia na tabela (data/leili_km_history.csv).
-    try:
-        shoe_km.update_watched_shoes(notify=True)
-    except Exception as e:
-        log.error("Falha ao atualizar tabela de km do tenis: %s", e)
+        fit_bytes = intervals_api.download_activity_fit(activity_id)
+        result = tp_api.upload_completed_fit(
+            fit_bytes,
+            filename=f"intervals-{activity_id}.fit",
+            workout_day=activity.get("start_date_local") or activity.get("start_time"),
+            title=activity.get("name"),
+            workout_type_id=workout_type_id,
+        )
+        state.mark_synced("intervals_to_tp", activity_id, signature)
+
+        if kind == "strength":
+            # Treino de forca: os treinadores so querem saber se foi realizado.
+            # Mensagem simples, sem nome/ID nem explicacao de "criado/anexado".
+            log.info("Intervals->TP OK: treino de forca %s sincronizado.", activity_id)
+            send_telegram_msg("✅ <b>Treino de força sincronizado com sucesso!</b>")
+            return
+
+        attached = result.get("_attached_to_planned")
+        if attached:
+            destino = f"anexado ao treino planejado (ID {result.get('_planned_workout_id')})"
+        else:
+            destino = (
+                "criado como treino novo no TP (nenhum planejado de corrida sem arquivo "
+                f"naquele dia; ID {result.get('_planned_workout_id')})"
+            )
+        log.info("Intervals->TP OK: atividade %s - %s", activity_id, destino)
+        send_telegram_msg(
+            f"✅ <b>Treino concluído sincronizado!</b>\n"
+            f"🏃 <code>{escape_html(activity.get('name') or activity_id)}</code> — {escape_html(destino)}."
+        )
+
+        # Quilometragem do tenis: o TP recalculou a distancia do equipamento apos
+        # este treino; grava a linha do dia na tabela (data/leili_km_history.csv).
+        try:
+            shoe_km.update_watched_shoes(notify=True)
+        except Exception as e:
+            log.error("Falha ao atualizar tabela de km do tenis: %s", e)
 
 
 @app.post("/webhook/intervals")
@@ -166,16 +230,32 @@ async def webhook_intervals(request: Request) -> dict:
     O segredo vem no campo "secret" do corpo JSON (nao em header), pois e assim
     que o Intervals.icu envia webhooks de OAuth apps.
     """
+    if not config.webhook_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="webhook desativado: INTERVALS_WEBHOOK_SECRET nao configurado",
+        )
+
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="corpo nao e JSON valido")
 
-    if config.webhook_secret and body.get("secret") != config.webhook_secret:
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="corpo JSON deve ser um objeto")
+
+    provided_secret = body.get("secret")
+    if not isinstance(provided_secret, str) or not hmac.compare_digest(
+        provided_secret, config.webhook_secret
+    ):
         raise HTTPException(status_code=403, detail="secret invalido")
 
+    events = body.get("events")
+    if not isinstance(events, list):
+        events = []
+
     processed = 0
-    for event in body.get("events", []):
+    for event in events:
         # So atividades concluidas nos interessam (ignora CALENDAR_UPDATED etc.)
         if event.get("type") not in ("ACTIVITY_UPLOADED", "ACTIVITY_ANALYZED"):
             continue
@@ -190,13 +270,13 @@ async def webhook_intervals(request: Request) -> dict:
             log.info("Webhook: atividade %s e %s (nao sincronizada); ignorando.", activity_id, act_type)
             continue
         try:
-            _upload_completed_to_tp(activity)
+            await run_in_threadpool(_upload_completed_to_tp, activity)
             processed += 1
         except Exception as e:
             log.error("Intervals->TP FALHOU atividade %s: %s", activity_id, e)
             send_telegram_msg(
-                f"❌ Falha ao subir atividade <code>{activity_id}</code> "
-                f"({activity.get('name', '')}) do Intervals para o TP: <code>{e}</code>"
+                f"❌ Falha ao subir atividade <code>{escape_html(activity_id)}</code> "
+                f"({escape_html(activity.get('name', ''))}) do Intervals para o TP: <code>{escape_html(e)}</code>"
             )
     return {"processed": processed}
 
@@ -230,8 +310,8 @@ def poll_completed_activities() -> None:
                 if _failed_poll_errors.get(activity_id) != str(e):
                     _failed_poll_errors[activity_id] = str(e)
                     send_telegram_msg(
-                        f"❌ Falha ao subir atividade <code>{activity_id}</code> "
-                        f"({act.get('name', '')}) ao TP: <code>{e}</code>. "
+                        f"❌ Falha ao subir atividade <code>{escape_html(activity_id)}</code> "
+                        f"({escape_html(act.get('name', ''))}) ao TP: <code>{escape_html(e)}</code>. "
                         "Alertas repetidos pausados ate o erro mudar; veja os logs."
                     )
     except Exception as e:
@@ -259,7 +339,7 @@ def refresh_tp_cookie_job() -> None:
         log.error("Renovacao automatica do cookie do TP falhou: %s", e)
         send_telegram_msg(
             "⚠️ Falha ao renovar o cookie do TrainingPeaks: "
-            f"<code>{e}</code>\nO bot continua com o cookie atual ate ele expirar."
+            f"<code>{escape_html(e)}</code>\nO bot continua com o cookie atual ate ele expirar."
         )
 
 
@@ -277,66 +357,7 @@ def update_shoe_km_job() -> None:
         log.error("Job de km do tenis falhou: %s", e)
 
 
-# ---------------------------------------------------------------- Ciclo de vida
-
-scheduler = BackgroundScheduler(timezone="UTC")
-
-
-@app.on_event("startup")
-def on_startup() -> None:
-    # Ida: a cada SYNC_INTERVAL_MINUTES (padrao 15)
-    scheduler.add_job(
-        sync_tp_to_intervals,
-        "interval",
-        minutes=config.sync_interval_minutes,
-        id="tp_to_intervals",
-        next_run_time=datetime.now(timezone.utc),  # primeira execucao logo apos a subida
-    )
-    # Volta (plano B): sondagem de atividades concluidas
-    if config.intervals_poll_minutes > 0:
-        scheduler.add_job(
-            poll_completed_activities,
-            "interval",
-            minutes=config.intervals_poll_minutes,
-            id="intervals_poll",
-        )
-    # Manutencao: renova o cookie do TP a cada 7 dias (primeira execucao na
-    # subida, para ja partir de um cookie fresco se houver credenciais).
-    if config.tp_username and config.tp_pass:
-        scheduler.add_job(
-            refresh_tp_cookie_job,
-            "interval",
-            days=7,
-            id="tp_cookie_refresh",
-            next_run_time=datetime.now(timezone.utc),
-        )
-    # Quilometragem do tenis: a cada ciclo de sincronizacao, verifica se o TP
-    # registrou novos km e grava/atualiza a linha do dia na tabela
-    # (data/leili_km_history.csv). Primeira execucao 30s apos a subida.
-    if config.sync_interval_minutes > 0:
-        scheduler.add_job(
-            update_shoe_km_job,
-            "interval",
-            minutes=config.sync_interval_minutes,
-            id="shoe_km_update",
-            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
-        )
-    scheduler.start()
-    log.info(
-        "Servico iniciado. Ida TP->Intervals a cada %d min; sondagem Intervals a cada %d min; "
-        "renovacao do cookie TP: %s.",
-        config.sync_interval_minutes,
-        config.intervals_poll_minutes,
-        "a cada 7 dias" if (config.tp_username and config.tp_pass) else "desativada (sem TP_USERNAME/TP_PASS)",
-    )
-    send_telegram_msg("🖥️ <b>bot_corrida acordou!</b> 🏃‍♂️💨")
-
-
-@app.on_event("shutdown")
-def on_shutdown() -> None:
-    scheduler.shutdown(wait=False)
-    log.info("Servico encerrado.")
-
+# ---------------------------------------------------------------- Rotas auxiliares
 
 @app.get("/health")
 def health() -> dict:

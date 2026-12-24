@@ -1,7 +1,8 @@
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    TZ=America/Sao_Paulo
 
 WORKDIR /app
 
@@ -13,9 +14,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # comando (sem ela: "error while loading shared libraries: libatomic.so.1").
 # --with-deps instala as demais bibliotecas de sistema do navegador.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libatomic1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && playwright install --with-deps chromium
+    && apt-get install -y --no-install-recommends libatomic1 tzdata \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY src/ ./src/
 

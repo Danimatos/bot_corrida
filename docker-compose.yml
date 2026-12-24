@@ -4,12 +4,14 @@ services:
     container_name: treino-sync-app
     restart: unless-stopped
     ports:
-      # Porta externa 8085 -> porta interna 8000 do uvicorn.
-      # Isolado dos outros apps (ERP / Gestor Financeiro) da VPS:
-      # nada aqui toca as portas 80/443 do Nginx do ERP.
-      - "8085:8000"
+      # Porta externa 8085 restrita ao loopback (127.0.0.1) -> porta interna
+      # 8000 do uvicorn. Acessivel via localhost:8085 e proxy reverso local;
+      # nada aqui expoe a porta diretamente nem toca 80/443 do Nginx do ERP.
+      - "127.0.0.1:8085:8000"
     env_file:
       - .env
+    environment:
+      - TZ=${TZ:-America/Sao_Paulo}
     volumes:
       # Estado de sincronizacao (dedup de treinos) persiste entre restarts
       - ./data:/app/data

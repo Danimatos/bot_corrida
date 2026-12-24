@@ -25,7 +25,7 @@ import csv
 import logging
 import os
 import threading
-from datetime import date, datetime, timezone
+from datetime import date
 
 from .config import config
 
@@ -52,12 +52,6 @@ def read_rows() -> list[dict]:
         return []
     with open(CSV_FILE, "r", encoding="utf-8", newline="") as f:
         return list(csv.DictReader(f))
-
-
-def _last_row_for(equipment_id: str) -> dict | None:
-    """Ultima linha ja gravada para o equipamento dado."""
-    rows = [r for r in read_rows() if r.get("equipment_id") == str(equipment_id)]
-    return rows[-1] if rows else None
 
 
 # ---------------------------------------------------------------- escrita
@@ -111,12 +105,11 @@ def upsert(equipment_id, equipment_name: str, km_total: float, n_workouts: int) 
         rows = read_rows()
 
         # Linha anterior (qualquer dia, inclusive hoje) deste equipamento:
-        prev = _last_row_for(eid)
+        prev = next((r for r in reversed(rows) if r.get("equipment_id") == eid), None)
         prev_km = float(prev.get("km_total") or 0) if prev else 0.0
-        prev_day = str(prev.get("date"))[:10] if prev else None
 
         # Protecao: contador de tenis nao anda para tras.
-        if prev and km_total < prev_km:
+        if prev and round(km_total, 2) < round(prev_km, 2):
             original = km_total
             km_total = prev_km
             if n_workouts < int(prev.get("n_workouts") or 0):
@@ -143,7 +136,7 @@ def upsert(equipment_id, equipment_name: str, km_total: float, n_workouts: int) 
 
         if today_row is not None:
             changed = (
-                float(today_row.get("km_total") or 0) != km_total
+                f"{float(today_row.get('km_total') or 0):.2f}" != f"{km_total:.2f}"
                 or int(float(today_row.get("n_workouts") or 0)) != n_workouts
             )
             today_row["km_total"] = f"{km_total:.2f}"

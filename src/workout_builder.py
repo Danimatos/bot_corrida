@@ -114,22 +114,25 @@ def _target(step: dict, primary_metric: str) -> dict | None:
         return {"pace": {"units": "%pace", "start": float(t_min), "end": float(t_max)}}
     if primary_metric == "percentOfThresholdHr":
         # TP manda % do limiar de FC (LTHR). Convertemos para % da FC maxima
-        # (%hr) usando TP_THRESHOLD_HR e MAX_HR (exame de esteira), capado em
-        # 100%: a Huawei usa % da FC maxima e recusa alvos em "bpm" com
-        # HTTP 400 ("The Strength ValueH is incorrect.").
-        # Ex: 70-86% de LTHR 179 -> 125-154 bpm -> 73-90% de MAX_HR 171;
-        # subida 105-115% de LTHR 179 -> capado em 171 bpm -> 100%.
+        # (%hr) usando TP_THRESHOLD_HR e MAX_HR (exame de esteira): a Huawei
+        # aceita apenas a faixa 20%-100% e recusa alvos em "bpm" com HTTP 400
+        # ("The Strength ValueH is incorrect."). Para garantir que nunca bata
+        # no teto/rejeite faixa fechada em 100%, alvos >= 100% viram 95%-99%
+        # (ex: subida 105-115% de LTHR 179 -> 95-99% de MAX_HR 171).
         lthr = config.tp_threshold_hr
         max_hr = config.max_hr
-        lo_bpm = min(round(float(t_min) * lthr / 100.0), max_hr)
-        lo = min(round(lo_bpm * 100.0 / max_hr), 100)
-        hi = None
-        if t_max is not None:
-            hi_bpm = min(round(float(t_max) * lthr / 100.0), max_hr)
-            hi = min(round(hi_bpm * 100.0 / max_hr), 100)
-        if hi is None or hi == lo:
-            return {"hr": {"units": "%hr", "value": lo}}
-        return {"hr": {"units": "%hr", "start": lo, "end": hi}}
+        lo = max(20, round(float(t_min) * lthr / max_hr))
+        hi = max(20, round(float(t_max) * lthr / max_hr)) if t_max is not None else None
+        if lo >= 100:
+            return {"hr": {"units": "%hr", "start": 95, "end": 99}}
+        if hi is not None:
+            if hi >= 100:
+                hi = 99
+                lo = min(lo, 95)
+            if hi == lo:
+                return {"hr": {"units": "%hr", "value": lo}}
+            return {"hr": {"units": "%hr", "start": lo, "end": hi}}
+        return {"hr": {"units": "%hr", "value": lo}}
     # metricas nao suportadas (power etc.): sem alvo, so duracao
     return None
 
